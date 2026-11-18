@@ -20,6 +20,20 @@ if (fs.existsSync(distPath)) {
 }
 
 const PORT = process.env.PORT || 3001;
+
+// WhatsApp credentials must live on Render's persistent disk, not the deploy's
+// temporary filesystem. Set RENDER_DISK_PATH=/var/data in Render, or provide
+// BAILEYS_AUTH_DIR as the full directory path.
+const AUTH_FOLDER = process.env.BAILEYS_AUTH_DIR
+  ? path.resolve(process.env.BAILEYS_AUTH_DIR)
+  : path.join(process.env.RENDER_DISK_PATH || process.cwd(), 'baileys_auth');
+
+if (!process.env.BAILEYS_AUTH_DIR && !process.env.RENDER_DISK_PATH) {
+  console.warn('[WhatsApp auth] No persistent-disk path configured. On Render, set RENDER_DISK_PATH=/var/data and attach a disk mounted at /var/data to keep the WhatsApp session across restarts.');
+} else {
+  console.log(`[WhatsApp auth] Persistent session directory: ${AUTH_FOLDER}`);
+}
+
 const server = http.createServer(app);
 
 // Attach WebSocket server directly to the same HTTP server
@@ -267,7 +281,7 @@ async function initWhatsAppSession() {
     status = 'CONNECTING';
     broadcast({ type: 'STATUS', status, qrDataUrl, connectedUser, groupsCount: groupsList.length });
 
-    const authFolder = path.join(process.cwd(), 'baileys_auth');
+    const authFolder = AUTH_FOLDER;
     if (!fs.existsSync(authFolder)) {
       fs.mkdirSync(authFolder, { recursive: true });
     }
@@ -349,7 +363,7 @@ async function initWhatsAppSession() {
 
         if (isLoggedOut) {
           console.log('Session logged out or expired. Clearing stale auth folder and generating fresh QR code...');
-          const authFolder = path.join(process.cwd(), 'baileys_auth');
+          const authFolder = AUTH_FOLDER;
           if (fs.existsSync(authFolder)) {
             try { fs.rmSync(authFolder, { recursive: true, force: true }); } catch (e) {}
           }
@@ -556,7 +570,7 @@ app.post('/api/disconnect', async (req, res) => {
     if (sock) {
       await sock.logout();
     }
-    const authFolder = path.join(process.cwd(), 'baileys_auth');
+    const authFolder = AUTH_FOLDER;
     if (fs.existsSync(authFolder)) {
       fs.rmSync(authFolder, { recursive: true, force: true });
     }
