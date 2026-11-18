@@ -1,11 +1,11 @@
 # Keep the WhatsApp session across Render restarts
 
-The Baileys authentication files must be stored on a Render Persistent Disk. A normal Render service filesystem is temporary and can be replaced during deploys/restarts.
+The Baileys authentication files must be stored on a Render Persistent Disk. A normal Render service filesystem is temporary and can be replaced during deploys/restarts. **Render Persistent Disks require a paid web service; Free web services do not support them.**
 
 ## Configure the Render service
 
 1. Open the **myListener** Web Service in the Render Dashboard.
-2. Open **Disks** and add a persistent disk.
+2. Confirm the service is on a paid plan, then open **Disks** and add a persistent disk.
 3. Set the mount path to `/var/data`. Choose a size appropriate for the service (the auth files are small).
 4. Under **Environment**, add `RENDER_DISK_PATH` with value `/var/data`.
 5. Save the changes and deploy/restart the service.
