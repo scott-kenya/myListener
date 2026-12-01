@@ -3,7 +3,7 @@ import cors from 'cors';
 import { WebSocketServer, WebSocket } from 'ws';
 import QRCode from 'qrcode';
 import qrcodeTerminal from 'qrcode-terminal';
-import makeWASocket, { useMultiFileAuthState, DisconnectReason } from '@whiskeysockets/baileys';
+import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestWaWebVersion } from '@whiskeysockets/baileys';
 import path from 'path';
 import fs from 'fs';
 import http from 'http';
@@ -227,6 +227,7 @@ let rawQrString = null;
 let connectedUser = null;
 let groupsList = [];
 let sock = null;
+let sessionInitInProgress = false;
 const processedMessageIds = new Set();
 const MAX_PROCESSED_MESSAGE_IDS = 10000;
 
@@ -276,6 +277,11 @@ async function sendWhatsAppAlert(lead) {
 
 // Initialize Baileys WhatsApp Connection
 async function initWhatsAppSession() {
+  if (sessionInitInProgress) {
+    console.log('[WhatsApp] Session initialization already in progress; skipping duplicate start.');
+    return;
+  }
+  sessionInitInProgress = true;
   try {
     console.log('🔄 Initializing WhatsApp connection...');
     status = 'CONNECTING';
@@ -288,7 +294,18 @@ async function initWhatsAppSession() {
 
     const { state, saveCreds } = await useMultiFileAuthState(authFolder);
 
+    // WhatsApp may reject Baileys' bundled client revision with HTTP 405.
+    // Resolve the live revision from WhatsApp Web itself and fail closed if unavailable.
+    const waVersionResult = await fetchLatestWaWebVersion();
+    if (!waVersionResult?.isLatest) {
+      const versionError = waVersionResult?.error?.message || 'Live WhatsApp Web version could not be verified';
+      console.error(`[WhatsApp version] Live version lookup failed; refusing to connect with a potentially stale bundled version. ${versionError}`);
+      throw new Error(versionError);
+    }
+    console.log(`[WhatsApp version] Using live WhatsApp Web version ${waVersionResult.version.join('.')}`);
+
     sock = makeWASocket({
+      version: waVersionResult.version,
       auth: state,
       printQRInTerminal: false,
       browser: ['GroupPulse AI', 'Chrome', '1.0.0']
@@ -470,10 +487,15 @@ async function initWhatsAppSession() {
       }
     });
 
+    sessionInitInProgress = false;
   } catch (err) {
+    sessionInitInProgress = false;
     console.error('Failed to start WhatsApp session:', err);
     status = 'DISCONNECTED';
     broadcast({ type: 'STATUS', status, qrDataUrl: null, connectedUser: null });
+    // Version lookup or socket setup failures do not emit a connection.close event.
+    // Retry more slowly than the normal disconnect path to avoid a tight loop.
+    setTimeout(initWhatsAppSession, 15000);
   }
 }
 
