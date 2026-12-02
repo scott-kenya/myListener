@@ -4,6 +4,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import QRCode from 'qrcode';
 import qrcodeTerminal from 'qrcode-terminal';
 import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestWaWebVersion } from '@whiskeysockets/baileys';
+import { usePostgresAuthState } from './src/utils/postgresAuthState.js';
 import path from 'path';
 import fs from 'fs';
 import http from 'http';
@@ -292,7 +293,17 @@ async function initWhatsAppSession() {
       fs.mkdirSync(authFolder, { recursive: true });
     }
 
-    const { state, saveCreds } = await useMultiFileAuthState(authFolder);
+    // Prefer PostgreSQL on Render Free so credentials AND Signal encryption keys
+    // survive restarts. Keep the file-based adapter as a local-development fallback.
+    const authState = process.env.DATABASE_URL
+      ? await usePostgresAuthState(process.env.DATABASE_URL)
+      : await useMultiFileAuthState(authFolder);
+    if (process.env.DATABASE_URL) {
+      console.log('[WhatsApp auth] Using PostgreSQL-backed credentials and Signal keys.');
+    } else {
+      console.warn('[WhatsApp auth] DATABASE_URL is missing; using local file storage, which is ephemeral on Render Free.');
+    }
+    const { state, saveCreds } = authState;
 
     // WhatsApp may reject Baileys' bundled client revision with HTTP 405.
     // Resolve the live revision from WhatsApp Web itself and fail closed if unavailable.
