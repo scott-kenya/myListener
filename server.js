@@ -379,20 +379,30 @@ async function initWhatsAppSession() {
         broadcast({ type: 'STATUS', status, qrDataUrl: null, connectedUser: null, groupsCount: 0 });
 
         if (isLoggedOut) {
-          console.log('Session logged out or expired. Clearing stale auth folder and generating fresh QR code...');
-          const authFolder = AUTH_FOLDER;
-          if (fs.existsSync(authFolder)) {
-            try { fs.rmSync(authFolder, { recursive: true, force: true }); } catch (e) {}
-          }
-          setTimeout(initWhatsAppSession, 2000);
+          // Never erase Baileys credentials automatically. On Render Free the
+          // auth directory is ephemeral, and clearing it removes the only
+          // recoverable copy of the linked-device state.
+          console.error(
+            '[WhatsApp auth] WhatsApp reported loggedOut. Existing auth files were PRESERVED. ' +
+            'Do not delete baileys_auth automatically; inspect/backup the session before manually relinking.'
+          );
+          status = 'REAUTH_REQUIRED';
+          broadcast({ type: 'STATUS', status, qrDataUrl: null, connectedUser: null, groups: groupsList });
+          // Stop retrying with a logged-out credential set. An operator can
+          // explicitly clear/relink after confirming a backup.
         } else {
           setTimeout(initWhatsAppSession, 5000);
         }
       }
     });
 
-    // Main Group Message Listener. Process every message in each upsert event.
+    // Main Group Message Listener. Baileys emits this only after successful
+    // decryption; encrypted group messages that fail sender-key decryption
+    // will not reach this handler, so compare this counter with Baileys logs.
+    let upsertEvents = 0;
     sock.ev.on('messages.upsert', async (m) => {
+      upsertEvents += 1;
+      console.log(`[WhatsApp listener] messages.upsert #${upsertEvents}; type=${m.type}; count=${Array.isArray(m.messages) ? m.messages.length : 0}`);
       if (m.type !== 'notify') return; // Ignore history/backfill events.
       if (!Array.isArray(m.messages) || m.messages.length === 0) return;
 
