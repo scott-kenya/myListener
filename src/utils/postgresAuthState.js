@@ -1,0 +1,126 @@
+import { Pool } from 'pg';
+import { BufferJSON, initAuthCreds, proto } from '@whiskeysockets/baileys';
+
+// One row stores the credentials; one row per Signal key stores the complete
+// serialized value. The composite key prevents collisions between key types.
+const poolByUrl = new Map();
+
+function getPool(connectionString) {
+  if (!poolByUrl.has(connectionString)) {
+    poolByUrl.set(connectionString, new Pool({
+      connectionString,
+      max: 3,
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 10_000
+    }));
+  }
+  return poolByUrl.get(connectionString);
+}
+
+function encode(value) {
+  return JSON.stringify(value, BufferJSON.replacer);
+}
+
+function decode(value) {
+  if (value == null) return value;
+  // PostgreSQL's jsonb parser returns a plain object. Round-tripping through
+  // BufferJSON restores Uint8Array/Buffer material used by Signal sessions.
+  return JSON.parse(JSON.stringify(value), BufferJSON.reviver);
+}
+
+export async function usePostgresAuthState(connectionString) {
+  if (!connectionString) {
+    throw new Error('DATABASE_URL is required for PostgreSQL WhatsApp auth storage.');
+  }
+
+  const pool = getPool(connectionString);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS baileys_auth_state (
+      namespace TEXT NOT NULL,
+      item_key TEXT NOT NULL,
+      value JSONB NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (namespace, item_key)
+    )
+  `);
+
+  const credsResult = await pool.query(
+    'SELECT value FROM baileys_auth_state WHERE namespace = $1 AND item_key = $2',
+    ['creds', 'primary']
+  );
+  const creds = credsResult.rows.length
+    ? decode(credsResult.rows[0].value)
+    : initAuthCreds();
+
+  const keys = {
+    async get(type, ids) {
+      if (!ids.length) return {};
+      const itemKeys = ids.map(id => `${type}:${id}`);
+      const result = await pool.query(
+        'SELECT item_key, value FROM baileys_auth_state WHERE namespace = $1 AND item_key = ANY($2::text[])',
+        ['keys', itemKeys]
+      );
+
+      const values = {};
+      for (const row of result.rows) {
+        const id = row.item_key.slice(type.length + 1);
+        let value = decode(row.value);
+        if (type === 'app-state-sync-key' && value) {
+          value = proto.Message.AppStateSyncKeyData.fromObject(value);
+        }
+        values[id] = value;
+      }
+      return values;
+    },
+
+    async set(data) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        for (const [type, entries] of Object.entries(data)) {
+          if (!entries) continue;
+          for (const [id, value] of Object.entries(entries)) {
+            const itemKey = `${type}:${id}`;
+            if (value == null) {
+              await client.query(
+                'DELETE FROM baileys_auth_state WHERE namespace = $1 AND item_key = $2',
+                ['keys', itemKey]
+              );
+            } else {
+              await client.query(
+                `INSERT INTO baileys_auth_state (namespace, item_key, value)
+                 VALUES ($1, $2, $3::jsonb)
+                 ON CONFLICT (namespace, item_key)
+                 DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+                ['keys', itemKey, encode(value)]
+              );
+            }
+          }
+        }
+        await client.query('COMMIT');
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      } finally {
+        client.release();
+      }
+    },
+
+    async clear() {
+      await pool.query('DELETE FROM baileys_auth_state WHERE namespace = $1', ['keys']);
+    }
+  };
+
+  return {
+    state: { creds, keys },
+    async saveCreds() {
+      await pool.query(
+        `INSERT INTO baileys_auth_state (namespace, item_key, value)
+         VALUES ($1, $2, $3::jsonb)
+         ON CONFLICT (namespace, item_key)
+         DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+        ['creds', 'primary', encode(creds)]
+      );
+    }
+  };
+}
