@@ -413,11 +413,46 @@ async function initWhatsAppSession() {
     let upsertEvents = 0;
     sock.ev.on('messages.upsert', async (m) => {
       upsertEvents += 1;
-      console.log(`[WhatsApp listener] messages.upsert #${upsertEvents}; type=${m.type}; count=${Array.isArray(m.messages) ? m.messages.length : 0}`);
-      if (m.type !== 'notify') return; // Ignore history/backfill events.
-      if (!Array.isArray(m.messages) || m.messages.length === 0) return;
+      const eventMessages = Array.isArray(m.messages) ? m.messages : [];
+      const diagnostics = eventMessages.reduce((summary, msg) => {
+        const remoteJid = msg?.key?.remoteJid || '';
+        const isGroup = remoteJid.endsWith('@g.us');
+        const hasMessage = Boolean(msg?.message);
+        summary.groups += Number(isGroup);
+        summary.fromMe += Number(Boolean(msg?.key?.fromMe));
+        summary.withMessage += Number(hasMessage);
+        summary.withoutMessage += Number(!hasMessage);
+        return summary;
+      }, { groups: 0, fromMe: 0, withMessage: 0, withoutMessage: 0 });
 
-      for (const msg of m.messages) {
+      console.log(
+        `[WhatsApp listener diagnostic] upsert #${upsertEvents}; type=${m.type}; count=${eventMessages.length}; ` +
+        `groupMessages=${diagnostics.groups}; fromMe=${diagnostics.fromMe}; ` +
+        `withMessage=${diagnostics.withMessage}; withoutMessage=${diagnostics.withoutMessage}`
+      );
+
+      // Log metadata only (never message text) so we can distinguish live events
+      // from history sync and identify which filters would exclude each message.
+      for (const msg of eventMessages) {
+        const remoteJid = msg?.key?.remoteJid || '';
+        if (!remoteJid.endsWith('@g.us')) continue;
+        const group = groupsList.find(item => item.id === remoteJid);
+        const participant = msg?.key?.participant || '';
+        const senderDigits = participant.split('@')[0].replace(/\D/g, '');
+        const maskedSender = senderDigits.length > 4
+          ? `…${senderDigits.slice(-4)}`
+          : (senderDigits || 'unknown');
+        console.log(
+          `[WhatsApp listener diagnostic] group="${group?.name || 'unlisted group'}"; ` +
+          `fromMe=${Boolean(msg?.key?.fromMe)}; hasMessage=${Boolean(msg?.message)}; ` +
+          `sender=${maskedSender}; eventType=${m.type}`
+        );
+      }
+
+      if (m.type !== 'notify') return; // Ignore history/backfill events.
+      if (eventMessages.length === 0) return;
+
+      for (const msg of eventMessages) {
         try {
           if (!msg?.message || msg.key?.fromMe) continue;
 
