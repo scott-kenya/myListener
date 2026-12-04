@@ -237,6 +237,10 @@ let lastConnectionUpdateAt = null;
 let lastConnectedAt = null;
 let lastDisconnectedAt = null;
 let lastDisconnectReason = null;
+let lastDisconnectStatusCode = null;
+let lastDisconnectErrorName = null;
+let lastDisconnectErrorMessage = null;
+let lastDisconnectCategory = null;
 let lastMessageUpsertAt = null;
 let lastMessageUpsertType = null;
 let messageUpsertTotal = 0;
@@ -256,6 +260,31 @@ let groupRefreshTimer = null;
 let groupRefreshInProgress = false;
 const processedMessageIds = new Set();
 const MAX_PROCESSED_MESSAGE_IDS = 10000;
+
+// Extract only safe, useful disconnect metadata. Do not serialize the full error,
+// which may contain protocol payloads or other sensitive connection details.
+function getDisconnectDiagnostics(lastDisconnect) {
+  const error = lastDisconnect?.error;
+  const errorMessage = typeof error?.message === 'string' ? error.message : '';
+  const errorName = typeof error?.name === 'string' ? error.name : '';
+  const statusCode = error?.output?.statusCode ?? error?.statusCode ?? null;
+  const combined = `${errorName} ${errorMessage}`.toLowerCase();
+
+  let category = 'unknown';
+  if (/ack|acknowledg/.test(combined)) category = 'ack';
+  else if (/conflict|replaced/.test(combined)) category = 'conflict';
+  else if (/timed? ?out|timeout/.test(combined)) category = 'timeout';
+  else if (/logged.?out|401/.test(combined) || statusCode === DisconnectReason.loggedOut) category = 'logged_out';
+  else if (/stream errored|connection closed|socket|websocket|network|econn|reset/.test(combined)) category = 'network_or_stream';
+
+  return {
+    statusCode: Number.isFinite(statusCode) ? statusCode : null,
+    errorName: errorName || null,
+    errorMessage: errorMessage.slice(0, 300) || null,
+    category,
+    reason: errorMessage || (statusCode ? `statusCode=${statusCode}` : 'disconnect_details_unavailable')
+  };
+}
 
 // Refresh the participating-group cache without touching the WhatsApp session.
 // A failed refresh leaves the last known-good list intact.
@@ -472,7 +501,6 @@ async function initWhatsAppSession() {
           }, 60000);
           heartbeatTimer.unref?.();
         }
-        lastDisconnectReason = null;
         status = 'CONNECTED';
         qrDataUrl = null;
         rawQrString = null;
@@ -497,11 +525,21 @@ async function initWhatsAppSession() {
 
       if (connection === 'close') {
         lastDisconnectedAt = lastConnectionUpdateAt;
-        const statusCode = lastDisconnect?.error?.output?.statusCode;
-        lastDisconnectReason = lastDisconnect?.error?.message || (statusCode ? `statusCode=${statusCode}` : 'unknown');
+        const disconnectDetails = getDisconnectDiagnostics(lastDisconnect);
+        lastDisconnectStatusCode = disconnectDetails.statusCode;
+        lastDisconnectErrorName = disconnectDetails.errorName;
+        lastDisconnectErrorMessage = disconnectDetails.errorMessage;
+        lastDisconnectCategory = disconnectDetails.category;
+        lastDisconnectReason = disconnectDetails.reason;
+        const statusCode = disconnectDetails.statusCode;
         const isLoggedOut = statusCode === DisconnectReason.loggedOut;
         const shouldReconnect = !isLoggedOut;
-        console.log(`⚠️ Connection closed (statusCode: ${statusCode}). Reconnecting? ${shouldReconnect}`);
+        console.warn(
+          `[WhatsApp disconnect diagnostic] category=${disconnectDetails.category}; ` +
+          `statusCode=${statusCode ?? 'unavailable'}; errorName=${disconnectDetails.errorName || 'unavailable'}; ` +
+          `reason=${disconnectDetails.errorMessage || 'details unavailable'}; ` +
+          `lastDisconnectPresent=${Boolean(lastDisconnect)}; reconnect=${shouldReconnect}; at=${lastDisconnectedAt}`
+        );
         
         status = 'DISCONNECTED';
         qrDataUrl = null;
@@ -693,6 +731,10 @@ function getWhatsAppDiagnostics() {
     lastConnectedAt,
     lastDisconnectedAt,
     lastDisconnectReason,
+    lastDisconnectStatusCode,
+    lastDisconnectErrorName,
+    lastDisconnectErrorMessage,
+    lastDisconnectCategory,
     lastMessageUpsertAt,
     lastMessageUpsertType,
     messageUpsertTotal,
