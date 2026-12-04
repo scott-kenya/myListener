@@ -229,6 +229,17 @@ let connectedUser = null;
 let groupsList = [];
 let sock = null;
 let sessionInitInProgress = false;
+
+// WhatsApp connection and message-event diagnostics. These are process-local
+// counters; they never contain message bodies, QR codes, or authentication data.
+let lastConnectionUpdateAt = null;
+let lastConnectedAt = null;
+let lastDisconnectedAt = null;
+let lastDisconnectReason = null;
+let lastMessageUpsertAt = null;
+let lastMessageUpsertType = null;
+let messageUpsertTotal = 0;
+const messageUpsertCounts = { notify: 0, append: 0, other: 0 };
 const processedMessageIds = new Set();
 const MAX_PROCESSED_MESSAGE_IDS = 10000;
 
@@ -326,6 +337,11 @@ async function initWhatsAppSession() {
 
     sock.ev.on('connection.update', async (update) => {
       const { connection, lastDisconnect, qr } = update;
+      lastConnectionUpdateAt = new Date().toISOString();
+
+      if (connection) {
+        console.log(`[WhatsApp connection] state=${connection}; status=${status}; updatedAt=${lastConnectionUpdateAt}`);
+      }
 
       if (qr) {
         status = 'QR_READY';
@@ -344,6 +360,8 @@ async function initWhatsAppSession() {
       }
 
       if (connection === 'open') {
+        lastConnectedAt = lastConnectionUpdateAt;
+        lastDisconnectReason = null;
         status = 'CONNECTED';
         qrDataUrl = null;
         rawQrString = null;
@@ -378,7 +396,9 @@ async function initWhatsAppSession() {
       }
 
       if (connection === 'close') {
+        lastDisconnectedAt = lastConnectionUpdateAt;
         const statusCode = lastDisconnect?.error?.output?.statusCode;
+        lastDisconnectReason = lastDisconnect?.error?.message || (statusCode ? `statusCode=${statusCode}` : 'unknown');
         const isLoggedOut = statusCode === DisconnectReason.loggedOut;
         const shouldReconnect = !isLoggedOut;
         console.log(`⚠️ Connection closed (statusCode: ${statusCode}). Reconnecting? ${shouldReconnect}`);
@@ -413,6 +433,14 @@ async function initWhatsAppSession() {
     let upsertEvents = 0;
     sock.ev.on('messages.upsert', async (m) => {
       upsertEvents += 1;
+      lastMessageUpsertAt = new Date().toISOString();
+      lastMessageUpsertType = typeof m.type === 'string' ? m.type : 'unknown';
+      messageUpsertTotal += 1;
+      if (lastMessageUpsertType === 'notify' || lastMessageUpsertType === 'append') {
+        messageUpsertCounts[lastMessageUpsertType] += 1;
+      } else {
+        messageUpsertCounts.other += 1;
+      }
       const eventMessages = Array.isArray(m.messages) ? m.messages : [];
       const diagnostics = eventMessages.reduce((summary, msg) => {
         const remoteJid = msg?.key?.remoteJid || '';
@@ -556,12 +584,41 @@ async function initWhatsAppSession() {
 }
 
 // REST Endpoints
+function getWhatsAppDiagnostics() {
+  return {
+    status,
+    socketPresent: Boolean(sock),
+    sessionInitInProgress,
+    lastConnectionUpdateAt,
+    lastConnectedAt,
+    lastDisconnectedAt,
+    lastDisconnectReason,
+    lastMessageUpsertAt,
+    lastMessageUpsertType,
+    messageUpsertTotal,
+    messageUpsertCounts: { ...messageUpsertCounts },
+    monitoredGroups: groupsList.length
+  };
+}
+
 app.get('/api/status', (req, res) => {
   res.json({
     status,
     qrDataUrl,
     connectedUser,
-    groups: groupsList
+    groups: groupsList,
+    diagnostics: getWhatsAppDiagnostics()
+  });
+});
+
+// Separate WhatsApp health endpoint: Render's /health only confirms that the
+// HTTP process is alive. This endpoint reports whether Baileys is connected.
+app.get('/health/whatsapp', (req, res) => {
+  const diagnostics = getWhatsAppDiagnostics();
+  const connected = status === 'CONNECTED' && Boolean(sock);
+  res.status(connected ? 200 : 503).json({
+    healthy: connected,
+    ...diagnostics
   });
 });
 
