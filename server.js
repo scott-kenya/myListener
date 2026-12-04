@@ -240,6 +240,17 @@ let lastMessageUpsertAt = null;
 let lastMessageUpsertType = null;
 let messageUpsertTotal = 0;
 const messageUpsertCounts = { notify: 0, append: 0, other: 0 };
+// Metadata-only counters for adjacent Baileys events. No message text or identifiers are stored.
+const baileysEventCounts = {
+  'chats.upsert': 0,
+  'chats.update': 0,
+  'messages.update': 0,
+  'messaging-history.set': 0,
+  'presence.update': 0
+};
+let lastBaileysEventAt = null;
+let lastBaileysEventName = null;
+let heartbeatTimer = null;
 const processedMessageIds = new Set();
 const MAX_PROCESSED_MESSAGE_IDS = 10000;
 
@@ -335,6 +346,30 @@ async function initWhatsAppSession() {
 
     sock.ev.on('creds.update', saveCreds);
 
+    // Observe adjacent Baileys activity without recording message bodies, phone
+    // numbers, JIDs, or other personal content. These events help distinguish a
+    // silent message stream from a completely idle socket.
+    for (const eventName of Object.keys(baileysEventCounts)) {
+      sock.ev.on(eventName, (payload) => {
+        baileysEventCounts[eventName] += 1;
+        lastBaileysEventAt = new Date().toISOString();
+        lastBaileysEventName = eventName;
+
+        let itemCount = 0;
+        if (Array.isArray(payload)) itemCount = payload.length;
+        else if (payload && typeof payload === 'object') {
+          const candidate = payload.chats || payload.messages || payload.contacts || payload.presences;
+          if (Array.isArray(candidate)) itemCount = candidate.length;
+          else itemCount = 1;
+        }
+
+        console.log(
+          `[WhatsApp event diagnostic] event=${eventName}; count=${itemCount}; ` +
+          `total=${baileysEventCounts[eventName]}; at=${lastBaileysEventAt}`
+        );
+      });
+    }
+
     sock.ev.on('connection.update', async (update) => {
       const { connection, lastDisconnect, qr } = update;
       lastConnectionUpdateAt = new Date().toISOString();
@@ -361,6 +396,25 @@ async function initWhatsAppSession() {
 
       if (connection === 'open') {
         lastConnectedAt = lastConnectionUpdateAt;
+        if (!heartbeatTimer) {
+          heartbeatTimer = setInterval(() => {
+            const now = Date.now();
+            const lastUpsertAgeSeconds = lastMessageUpsertAt
+              ? Math.max(0, Math.floor((now - Date.parse(lastMessageUpsertAt)) / 1000))
+              : null;
+            const lastEventAgeSeconds = lastBaileysEventAt
+              ? Math.max(0, Math.floor((now - Date.parse(lastBaileysEventAt)) / 1000))
+              : null;
+            console.log(
+              `[WhatsApp heartbeat] status=${status}; socketPresent=${Boolean(sock)}; ` +
+              `uptimeSeconds=${Math.floor(process.uptime())}; groups=${groupsList.length}; ` +
+              `upserts=${messageUpsertTotal}; notify=${messageUpsertCounts.notify}; ` +
+              `append=${messageUpsertCounts.append}; lastUpsertAgeSeconds=${lastUpsertAgeSeconds}; ` +
+              `lastOtherEvent=${lastBaileysEventName || 'none'}; lastOtherEventAgeSeconds=${lastEventAgeSeconds}`
+            );
+          }, 60000);
+          heartbeatTimer.unref?.();
+        }
         lastDisconnectReason = null;
         status = 'CONNECTED';
         qrDataUrl = null;
@@ -597,6 +651,10 @@ function getWhatsAppDiagnostics() {
     lastMessageUpsertType,
     messageUpsertTotal,
     messageUpsertCounts: { ...messageUpsertCounts },
+    baileysEventCounts: { ...baileysEventCounts },
+    lastBaileysEventAt,
+    lastBaileysEventName,
+    processUptimeSeconds: Math.floor(process.uptime()),
     monitoredGroups: groupsList.length
   };
 }
