@@ -251,9 +251,43 @@ const baileysEventCounts = {
 let lastBaileysEventAt = null;
 let lastBaileysEventName = null;
 let heartbeatTimer = null;
+let groupRefreshTimer = null;
+let groupRefreshInProgress = false;
 const processedMessageIds = new Set();
 const MAX_PROCESSED_MESSAGE_IDS = 10000;
 
+// Refresh the participating-group cache without touching the WhatsApp session.
+// A failed refresh leaves the last known-good list intact.
+async function refreshParticipatingGroups(trigger = 'scheduled') {
+  if (status !== 'CONNECTED' || !sock || typeof sock.groupFetchAllParticipating !== 'function') {
+    return { refreshed: false, reason: 'not_connected', count: groupsList.length };
+  }
+  if (groupRefreshInProgress) {
+    return { refreshed: false, reason: 'already_running', count: groupsList.length };
+  }
+  groupRefreshInProgress = true;
+  try {
+    const fetchedGroups = await sock.groupFetchAllParticipating();
+    const refreshedGroups = Object.values(fetchedGroups).map(g => ({
+      id: g.id,
+      name: g.subject || 'Unnamed Group',
+      membersCount: g.participants ? g.participants.length : 0,
+      platform: 'WhatsApp (Real)'
+    }));
+    const previousCount = groupsList.length;
+    groupsList = refreshedGroups;
+    console.log('[WhatsApp groups] Refreshed via ' + trigger + '; groups=' + groupsList.length +
+      '; previous=' + previousCount + '; added=' + Math.max(0, groupsList.length - previousCount));
+    broadcast({ type: 'STATUS', status, qrDataUrl: null, connectedUser, groups: groupsList });
+    return { refreshed: true, count: groupsList.length, previousCount };
+  } catch (err) {
+    console.error('[WhatsApp groups] Refresh failed via ' + trigger + '; keeping ' + groupsList.length +
+      ' cached groups: ' + err.message);
+    return { refreshed: false, reason: 'refresh_failed', count: groupsList.length };
+  } finally {
+    groupRefreshInProgress = false;
+  }
+}
 const broadcast = (data) => {
   const payload = JSON.stringify(data);
   wss.clients.forEach((client) => {
@@ -396,6 +430,12 @@ async function initWhatsAppSession() {
 
       if (connection === 'open') {
         lastConnectedAt = lastConnectionUpdateAt;
+        if (!groupRefreshTimer) {
+          groupRefreshTimer = setInterval(() => {
+            refreshParticipatingGroups('five-minute interval');
+          }, 5 * 60 * 1000);
+          groupRefreshTimer.unref?.();
+        }
         if (!heartbeatTimer) {
           heartbeatTimer = setInterval(() => {
             const now = Date.now();
@@ -427,18 +467,7 @@ async function initWhatsAppSession() {
         console.log('👂 NOW ACTIVELY LISTENING TO ALL JOINED WHATSAPP GROUPS...');
         console.log('================================================================\n');
 
-        try {
-          const fetchedGroups = await sock.groupFetchAllParticipating();
-          groupsList = Object.values(fetchedGroups).map(g => ({
-            id: g.id,
-            name: g.subject || 'Unnamed Group',
-            membersCount: g.participants ? g.participants.length : 0,
-            platform: 'WhatsApp (Real)'
-          }));
-          console.log(`📋 Found ${groupsList.length} active WhatsApp groups being monitored.`);
-        } catch (err) {
-          console.error('Error fetching groups list:', err.message);
-        }
+        await refreshParticipatingGroups('connection-open');
 
         broadcast({ 
           type: 'STATUS', 
