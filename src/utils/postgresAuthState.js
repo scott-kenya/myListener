@@ -124,3 +124,42 @@ export async function usePostgresAuthState(connectionString) {
     }
   };
 }
+
+
+// Acquire a PostgreSQL session-level advisory lock so only one application
+// process can use the primary Baileys credentials at a time. Keep this client
+// checked out for the lifetime of the WhatsApp session: the lock belongs to
+// the PostgreSQL connection, not to a transaction.
+export async function acquirePostgresWhatsAppSessionLock(connectionString) {
+  if (!connectionString) {
+    throw new Error('DATABASE_URL is required for the WhatsApp session lock.');
+  }
+
+  const pool = getPool(connectionString);
+  const client = await pool.connect();
+  try {
+    const result = await client.query(
+      'SELECT pg_try_advisory_lock(7412, 1) AS acquired'
+    );
+    if (!result.rows[0]?.acquired) {
+      client.release();
+      return null;
+    }
+
+    let released = false;
+    return {
+      async release() {
+        if (released) return;
+        released = true;
+        try {
+          await client.query('SELECT pg_advisory_unlock(7412, 1)');
+        } finally {
+          client.release();
+        }
+      }
+    };
+  } catch (error) {
+    client.release();
+    throw error;
+  }
+}

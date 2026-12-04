@@ -4,7 +4,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import QRCode from 'qrcode';
 import qrcodeTerminal from 'qrcode-terminal';
 import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestWaWebVersion } from '@whiskeysockets/baileys';
-import { usePostgresAuthState } from './src/utils/postgresAuthState.js';
+import { usePostgresAuthState, acquirePostgresWhatsAppSessionLock } from './src/utils/postgresAuthState.js';
 import path from 'path';
 import fs from 'fs';
 import http from 'http';
@@ -229,6 +229,7 @@ let connectedUser = null;
 let groupsList = [];
 let sock = null;
 let sessionInitInProgress = false;
+let postgresWhatsAppSessionLock = null;
 
 // WhatsApp connection and message-event diagnostics. These are process-local
 // counters; they never contain message bodies, QR codes, or authentication data.
@@ -340,6 +341,22 @@ async function initWhatsAppSession() {
   }
   sessionInitInProgress = true;
   try {
+    // On Render, protect the primary Baileys credentials with a PostgreSQL
+    // advisory lock. During a rolling deployment, a replacement process waits
+    // until the old process exits and releases its database connection.
+    if (process.env.DATABASE_URL && !postgresWhatsAppSessionLock) {
+      postgresWhatsAppSessionLock = await acquirePostgresWhatsAppSessionLock(process.env.DATABASE_URL);
+      if (!postgresWhatsAppSessionLock) {
+        status = 'WAITING_FOR_SESSION_LOCK';
+        sessionInitInProgress = false;
+        console.warn('[WhatsApp session lock] Another process owns the session; waiting 10 seconds before retrying.');
+        broadcast({ type: 'STATUS', status, qrDataUrl: null, connectedUser: null, groupsCount: groupsList.length });
+        setTimeout(initWhatsAppSession, 10000);
+        return;
+      }
+      console.log('[WhatsApp session lock] Acquired PostgreSQL single-session lock.');
+    }
+
     console.log('🔄 Initializing WhatsApp connection...');
     status = 'CONNECTING';
     broadcast({ type: 'STATUS', status, qrDataUrl, connectedUser, groupsCount: groupsList.length });
