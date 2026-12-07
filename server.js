@@ -152,6 +152,15 @@ class LeadDeduplicator {
       .trim();
   }
 
+  forget(senderPhone, rawText) {
+    const normalized = this.normalizeForDedupe(rawText);
+    const hasValidPhone = senderPhone && senderPhone !== 'Unknown' && senderPhone.length >= 7;
+    const senderKey = hasValidPhone ? `sender:${senderPhone}:${normalized.slice(0, 80)}` : null;
+    const contentKey = normalized.length >= 15 ? `content:${normalized.slice(0, 100)}` : null;
+    if (senderKey) this.recentLeads.delete(senderKey);
+    if (contentKey) this.recentLeads.delete(contentKey);
+  }
+
   checkAndRecord(senderPhone, rawText, groupName) {
     this.cleanup();
     const now = Date.now();
@@ -334,12 +343,12 @@ async function sendWhatsAppAlert(lead) {
     return false;
   }
 
-  const priorityLabel = '🏡 POTENTIAL NYALI / WESTLANDS / KILELESHWA INQUIRY';
+  const priorityLabel = '🏡 POTENTIAL ACCOMMODATION INQUIRY';
 
   const text = [
     priorityLabel,
     '',
-    `📍 Area: ${(lead.matchedAreas || []).join(', ') || 'Nyali / Westlands / Kileleshwa'}`,
+    `📍 Area: ${(lead.matchedAreas || []).join(', ') || 'Nyali / Kileleshwa / Westlands / Kilimani / Lavington'}`,
     `👥 Group: ${lead.groupName || 'WhatsApp Group'}`,
     `👤 Sender: ${lead.author || 'Unknown'} (${lead.authorPhone || 'Unknown'})`,
     `🏷️ Category: ${lead.ruleName || 'Property inquiry'}`,
@@ -351,15 +360,24 @@ async function sendWhatsAppAlert(lead) {
     `⏰ Time: ${lead.timestamp || new Date().toLocaleString('en-KE', { timeZone: 'Africa/Nairobi' })}`
   ].join('\n');
 
-  try {
-    const recipient = getLeadsWhatsAppJid();
-    await sock.sendMessage(recipient, { text });
-    console.log(`[WhatsApp alert] Guest enquiry alert sent to ${recipient}.`);
-    return true;
-  } catch (err) {
-    console.error('[WhatsApp alert] Failed to send lead:', err.message);
-    return false;
+  const recipient = getLeadsWhatsAppJid();
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      if (!sock || status !== 'CONNECTED') {
+        throw new Error('WhatsApp session disconnected before delivery');
+      }
+      await sock.sendMessage(recipient, { text });
+      console.log(`[WhatsApp alert] Guest enquiry alert delivered to ${recipient}; attempt=${attempt}.`);
+      return true;
+    } catch (err) {
+      console.error(`[WhatsApp alert] Delivery attempt ${attempt}/3 failed for ${recipient}: ${err.message}`);
+      if (attempt < 3) {
+        await new Promise(resolve => setTimeout(resolve, attempt * 1500));
+      }
+    }
   }
+  console.error(`[WhatsApp alert] DELIVERY FAILED after 3 attempts; recipient=${recipient}; leadId=${lead.id || 'unknown'}.`);
+  return false;
 }
 
 // Initialize Baileys WhatsApp Connection
@@ -615,12 +633,29 @@ async function initWhatsAppSession() {
         );
       }
 
-      if (m.type !== 'notify') return; // Ignore history/backfill events.
+      // Process live notifications and only very recent append events. Baileys can
+      // deliver newly received messages as append; older append batches are history
+      // backfill and must never trigger a burst of stale lead alerts.
+      if (m.type !== 'notify' && m.type !== 'append') return;
       if (eventMessages.length === 0) return;
 
       for (const msg of eventMessages) {
         try {
           if (!msg?.message || msg.key?.fromMe) continue;
+
+          if (m.type === 'append') {
+            const messageTimestamp = Number(msg.messageTimestamp);
+            const messageAgeMs = Number.isFinite(messageTimestamp)
+              ? Date.now() - (messageTimestamp * 1000)
+              : Number.POSITIVE_INFINITY;
+            // Append is also used for historical sync. Only consider messages
+            // timestamped within the last 15 minutes (allow 60s clock skew).
+            if (messageAgeMs > 15 * 60 * 1000 || messageAgeMs < -60 * 1000) {
+              console.log('[WhatsApp listener] Skipped stale/undated append message; ageSeconds=' +
+                (Number.isFinite(messageAgeMs) ? Math.round(messageAgeMs / 1000) : 'unknown'));
+              continue;
+            }
+          }
 
           const remoteJid = msg.key?.remoteJid;
           const messageId = msg.key?.id;
@@ -670,15 +705,8 @@ async function initWhatsAppSession() {
             continue; // SKIP extra prompt! Only ONE prompt is sent!
           }
 
-          if (remoteJid && messageId) {
-            const dedupeKey = `${remoteJid}:${messageId}`;
-            if (processedMessageIds.has(dedupeKey)) continue;
-            processedMessageIds.add(dedupeKey);
-            if (processedMessageIds.size > MAX_PROCESSED_MESSAGE_IDS) {
-              const oldestKey = processedMessageIds.values().next().value;
-              processedMessageIds.delete(oldestKey);
-            }
-          }
+          const messageDedupeKey = remoteJid && messageId ? `${remoteJid}:${messageId}` : null;
+          if (messageDedupeKey && processedMessageIds.has(messageDedupeKey)) continue;
 
           console.log(`\n🏠 GUEST ENQUIRY MATCHED in [${groupName}]!`);
           console.log(`Category: ${match.ruleName}`);
@@ -702,7 +730,22 @@ async function initWhatsAppSession() {
           };
 
           broadcast({ type: 'REAL_MESSAGE', message: leadAlert });
-          await sendWhatsAppAlert(leadAlert);
+          const delivered = await sendWhatsAppAlert(leadAlert);
+          if (delivered) {
+            if (messageDedupeKey) {
+              processedMessageIds.add(messageDedupeKey);
+              if (processedMessageIds.size > MAX_PROCESSED_MESSAGE_IDS) {
+                const oldestKey = processedMessageIds.values().next().value;
+                processedMessageIds.delete(oldestKey);
+              }
+            }
+          } else {
+            // Do not let a failed send poison the six-hour dedupe window.
+            // A later repost/re-delivery of this inquiry can be attempted again.
+            leadDeduplicator.forget(senderPhone, text);
+            if (messageDedupeKey) processedMessageIds.delete(messageDedupeKey);
+            console.error(`[WhatsApp alert] Lead remains eligible for retry; group="${groupName}"; messageId=${messageId || 'unknown'}.`);
+          }
         } catch (messageError) {
           console.error('[WhatsApp] Failed to process an incoming group message:', messageError.message);
         }
@@ -788,7 +831,7 @@ app.get('/qr', (req, res) => {
           <h2>✅ WhatsApp is Connected!</h2>
           <p>Listening to groups in real time.</p>
           <p>Account: <strong>${connectedUser ? connectedUser.id : 'Active'}</strong></p>
-          <p style="color: #8696a0; font-size: 13px;">Any matching Nyali / Westlands / Kileleshwa property leads will be sent to WhatsApp number 0724345098.</p>
+          <p style="color: #8696a0; font-size: 13px;">Any matching Nyali / Kileleshwa / Westlands / Kilimani / Lavington property leads will be sent to the configured WhatsApp destination: ${LEADS_WHATSAPP_NUMBER}.</p>
         </div>
       </body>
       </html>
@@ -888,7 +931,7 @@ app.post('/api/test-whatsapp', async (req, res) => {
   res.status(success ? 200 : 503).json({
     success,
     message: success
-      ? 'Test alert sent to WhatsApp number 0724345098.'
+      ? 'Test alert sent to the configured WhatsApp destination.'
       : 'Test alert could not be sent. Check that WhatsApp is connected and review the server logs.'
   });
 });
