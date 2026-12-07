@@ -7,12 +7,22 @@ const poolByUrl = new Map();
 
 function getPool(connectionString) {
   if (!poolByUrl.has(connectionString)) {
-    poolByUrl.set(connectionString, new Pool({
+    const pool = new Pool({
       connectionString,
       max: 3,
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 10_000
-    }));
+    });
+
+    // PostgreSQL can terminate an idle pooled connection during maintenance or
+    // a transient network interruption. node-postgres emits that failure on the
+    // Pool; without an error listener it can become an uncaught process error.
+    // The pool removes the broken client and creates a replacement on demand.
+    pool.on('error', (error) => {
+      console.error('[PostgreSQL pool] Idle client error; the pool will replace the connection:', error?.message || error);
+    });
+
+    poolByUrl.set(connectionString, pool);
   }
   return poolByUrl.get(connectionString);
 }
@@ -99,7 +109,13 @@ export async function usePostgresAuthState(connectionString) {
         }
         await client.query('COMMIT');
       } catch (error) {
-        await client.query('ROLLBACK');
+        // Preserve the original write error even if the connection was lost
+        // and the rollback itself can no longer be sent.
+        try {
+          await client.query('ROLLBACK');
+        } catch (rollbackError) {
+          console.error('[PostgreSQL auth] Rollback failed after a key-store write error:', rollbackError?.message || rollbackError);
+        }
         throw error;
       } finally {
         client.release();

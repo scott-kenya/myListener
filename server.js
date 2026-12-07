@@ -442,7 +442,16 @@ async function initWhatsAppSession() {
       browser: ['GroupPulse AI', 'Chrome', '1.0.0']
     });
 
-    sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('creds.update', async () => {
+      try {
+        await saveCreds();
+      } catch (error) {
+        // A transient PostgreSQL outage must not become an unhandled rejection
+        // from Baileys' EventEmitter callback. Later credential updates retry
+        // persistence; the pool reconnects after a broken idle connection.
+        console.error('[WhatsApp auth] Failed to persist updated credentials:', error?.message || error);
+      }
+    });
 
     // Observe adjacent Baileys activity without recording message bodies, phone
     // numbers, JIDs, or other personal content. These events help distinguish a
