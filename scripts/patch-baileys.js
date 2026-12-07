@@ -1,14 +1,8 @@
 /**
  * Guarded compatibility patch for @whiskeysockets/baileys 7.0.0-rc14.
- *
- * Upstream issue: WhiskeySockets/Baileys#2901
- * - Do not force-recreate every LID session during ordinary USync lookups.
- * - Include retry keys on the first failed decrypt.
- * - Resolve the sender participant (not the group JID) when repairing a
- *   group-message session.
- *
- * This script intentionally fails closed if the installed package's code
- * shape differs. It never edits authentication credentials or Signal state.
+ * Upstream: WhiskeySockets/Baileys#2901.
+ * Never edits authentication credentials or persisted Signal state.
+ * Fails closed if the installed package differs from the expected rc14 code.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -17,25 +11,23 @@ const packageRoot = path.join(process.cwd(), 'node_modules', '@whiskeysockets', 
 const patches = [
   {
     file: path.join(packageRoot, 'lib', 'Socket', 'messages-send.js'),
-    edits: [
-      {
-        name: 'avoid forced LID session recreation on every USync lookup',
-        pattern: /await assertSessions\\(lids,\\s*true\\);/g,
-        replacement: 'await assertSessions(lids);'
-      }
-    ]
+    edits: [{
+      name: 'avoid forced LID session recreation on every USync lookup',
+      pattern: /await assertSessions\(lids,\s*true\);/g,
+      replacement: 'await assertSessions(lids);'
+    }]
   },
   {
     file: path.join(packageRoot, 'lib', 'Socket', 'messages-recv.js'),
     edits: [
       {
         name: 'include session keys in the first decrypt retry',
-        pattern: /sendRetryRequest\\(node,\\s*!encNode\\)/g,
+        pattern: /sendRetryRequest\(node,\s*!encNode\)/g,
         replacement: 'sendRetryRequest(node, true)'
       },
       {
         name: 'repair the group participant session rather than the group JID',
-        pattern: /const fromJid = node\\.attrs\\.from;/g,
+        pattern: /const fromJid = node\.attrs\.from;/g,
         replacement: 'const fromJid = node.attrs.participant || node.attrs.from;'
       }
     ]
@@ -49,11 +41,9 @@ function applyEdit(source, edit, file) {
     return source;
   }
   if (matches.length !== 1) {
-    throw new Error(
-      '[Baileys compatibility] Expected exactly one match for "' +
+    throw new Error('[Baileys compatibility] Expected exactly one match for "' +
       edit.name + '" in ' + file + ', found ' + matches.length +
-      '. Refusing to deploy with an unverified patch.'
-    );
+      '. Refusing to deploy with an unverified patch.');
   }
   console.log('[Baileys compatibility] applied: ' + edit.name);
   return source.replace(edit.pattern, edit.replacement);
@@ -68,7 +58,9 @@ for (const entry of patches) {
     throw new Error('[Baileys compatibility] Expected Baileys file not found: ' + entry.file);
   }
   let source = fs.readFileSync(entry.file, 'utf8');
-  for (const edit of entry.edits) source = applyEdit(source, edit, path.relative(process.cwd(), entry.file));
+  for (const edit of entry.edits) {
+    source = applyEdit(source, edit, path.relative(process.cwd(), entry.file));
+  }
   fs.writeFileSync(entry.file, source, 'utf8');
 }
 
