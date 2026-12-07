@@ -66,6 +66,6 @@ export function checkMessageForKeywords(messageText) {
     ],
     matchedAreas: areaNames,
     categories: [ruleName],
-    leadType: \`Potential \${areaNames.join(' / ')} Client / Guest\`
+    leadType: `Potential ${areaNames.join(' / ')} Client / Guest`
   };
 }
